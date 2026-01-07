@@ -7,6 +7,9 @@ import yfinance as yf
 import pandas as pd
 import numpy as np
 from enum import Enum
+import requests
+import time
+from functools import wraps
 
 app = FastAPI(
     title="PyFinance API",
@@ -90,6 +93,57 @@ class TechnicalIndicators(BaseModel):
     macd: Optional[float] = None
     signal: Optional[float] = None
 
+
+# HTTP session and retry helpers for yfinance
+session = requests.Session()
+session.headers.update(
+    {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/121.0.0.0 Safari/537.36"
+        )
+    }
+)
+
+
+def retry_on_failure(max_retries: int = 3, delay: int = 2):
+    """Simple retry decorator with exponential backoff."""
+
+    def decorator(func):
+        @wraps(func)
+        def wrapper(*args, **kwargs):
+            last_exc = None
+            for attempt in range(max_retries):
+                try:
+                    return func(*args, **kwargs)
+                except Exception as e:  # noqa: BLE001
+                    last_exc = e
+                    if attempt == max_retries - 1:
+                        break
+                    # exponential backoff: delay, 2*delay, 3*delay, ...
+                    time.sleep(delay * (attempt + 1))
+            raise last_exc
+
+        return wrapper
+
+    return decorator
+
+
+@retry_on_failure()
+def fetch_history(symbol: str, **kwargs):
+    """Fetch price history with retries and custom User-Agent session."""
+    ticker = yf.Ticker(symbol.upper(), session=session)
+    return ticker.history(**kwargs)
+
+
+@retry_on_failure()
+def fetch_info(symbol: str) -> dict:
+    """Fetch ticker info with retries and custom User-Agent session."""
+    ticker = yf.Ticker(symbol.upper(), session=session)
+    return ticker.info
+
+
 # Helper functions
 def calculate_sma(data: pd.Series, period: int) -> float:
     """Calculate Simple Moving Average"""
@@ -140,8 +194,7 @@ async def get_stock_price(
 ):
     """Get historical stock prices"""
     try:
-        stock = yf.Ticker(symbol.upper())
-        hist = stock.history(period=period.value, interval=interval.value)
+        hist = fetch_history(symbol, period=period.value, interval=interval.value)
         
         if hist.empty:
             raise HTTPException(status_code=404, detail=f"No data found for symbol {symbol}")
@@ -166,8 +219,7 @@ async def get_stock_price(
 async def get_stock_info(symbol: str):
     """Get stock company information"""
     try:
-        stock = yf.Ticker(symbol.upper())
-        info = stock.info
+        info = fetch_info(symbol)
         
         return StockInfo(
             symbol=symbol.upper(),
@@ -188,8 +240,7 @@ async def get_stock_info(symbol: str):
 async def get_technical_indicators(symbol: str):
     """Get technical indicators for a stock"""
     try:
-        stock = yf.Ticker(symbol.upper())
-        hist = stock.history(period="1y")
+        hist = fetch_history(symbol, period="1y")
         
         if hist.empty:
             raise HTTPException(status_code=404, detail=f"No data found for symbol {symbol}")
@@ -223,8 +274,8 @@ async def analyze_portfolio(portfolio: List[PortfolioItem]):
         total_cost = 0
         
         for item in portfolio:
-            stock = yf.Ticker(item.symbol.upper())
-            current_price = stock.info.get('currentPrice')
+            info = fetch_info(item.symbol)
+            current_price = info.get('currentPrice')
             
             if not current_price:
                 raise HTTPException(
@@ -276,7 +327,7 @@ async def analyze_portfolio(portfolio: List[PortfolioItem]):
 async def get_dividends(symbol: str):
     """Get dividend history"""
     try:
-        stock = yf.Ticker(symbol.upper())
+        stock = yf.Ticker(symbol.upper(), session=session)
         dividends = stock.dividends
         
         if dividends.empty:
@@ -311,9 +362,8 @@ async def compare_stocks(
         comparison = []
         
         for symbol in symbol_list:
-            stock = yf.Ticker(symbol)
-            hist = stock.history(period=period.value)
-            info = stock.info
+            hist = fetch_history(symbol, period=period.value)
+            info = fetch_info(symbol)
             
             if not hist.empty:
                 start_price = hist['Close'].iloc[0]
@@ -360,7 +410,7 @@ async def get_financials(
 ):
     """Get financial statements (income, balance sheet, or cash flow)"""
     try:
-        stock = yf.Ticker(symbol.upper())
+        stock = yf.Ticker(symbol.upper(), session=session)
         
         if period == "quarterly":
             if statement_type == "income":
@@ -412,7 +462,7 @@ async def get_revenue(
 ):
     """Get revenue data specifically"""
     try:
-        stock = yf.Ticker(symbol.upper())
+        stock = yf.Ticker(symbol.upper(), session=session)
         
         if period == "quarterly":
             financials = stock.quarterly_financials
@@ -462,8 +512,7 @@ async def get_revenue(
 async def get_latest_revenue(symbol: str):
     """Get the most recent revenue figure"""
     try:
-        stock = yf.Ticker(symbol.upper())
-        info = stock.info
+        info = fetch_info(symbol)
         
         total_revenue = info.get('totalRevenue')
         revenue_per_share = info.get('revenuePerShare')
